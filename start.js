@@ -97,10 +97,35 @@ process.on('unhandledRejection', e => console.error('[SUPERVISOR] unhandled reje
 function shutdown(sig) {
     console.log(`[SUPERVISOR] ${sig} received, shutting down.`);
     shuttingDown = true;
+    if (tgChild) { try { tgChild.kill('SIGTERM'); } catch (_) {} }
     if (current) { try { current.kill('SIGTERM'); } catch (_) {} setTimeout(() => process.exit(0), 4000); }
     else process.exit(0);
 }
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT',  () => shutdown('SIGINT'));
 
+// ── Telegram bot (co-hosted) — starts when tgBotToken / TG_BOT_TOKEN is set ──
+function tgEnabled() {
+    try { delete require.cache[require.resolve('./settings')]; return !!require('./settings').tgBotToken; } catch (_) { return !!(process.env.TG_BOT_TOKEN || process.env.BOT_TOKEN); }
+}
+let tgChild = null, tgDelay = 3000;
+function launchTG() {
+    if (shuttingDown) return;
+    if (!tgEnabled()) { setTimeout(launchTG, 60000); return; }       // re-check: token may be added later
+    if (!fs.existsSync(path.join(__dirname, 'tgbot', 'index.js'))) return;
+    const t0 = Date.now();
+    console.log('\x1b[36m[SUPERVISOR]\x1b[0m Starting Telegram bot');
+    tgChild = spawn(process.execPath, [path.join(__dirname, 'tgbot', 'index.js')], {
+        stdio: 'inherit', env: { ...process.env, LIAM_COHOST: '1' },
+    });
+    tgChild.on('exit', code => {
+        tgChild = null; if (shuttingDown) return;
+        tgDelay = (Date.now() - t0 > 60000) ? 3000 : Math.min(tgDelay * 2, 60000);
+        console.log(`\x1b[33m[SUPERVISOR]\x1b[0m Telegram bot exited (code=${code}) — restart in ${tgDelay / 1000}s`);
+        setTimeout(launchTG, tgDelay);
+    });
+    tgChild.on('error', e => console.error('[SUPERVISOR] TG spawn failed:', e.message));
+}
+
 launch();
+setTimeout(launchTG, 8000);

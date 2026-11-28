@@ -164,27 +164,38 @@ function pushSSE(event, data) {
 }
 
 // ── Token validation ───────────────────────────────────────────────────────
+function curToken() {
+    let t = process.env.BRIDGE_TOKEN || (global._liamBridge && global._liamBridge.token) || config.bridgeToken || config.settings?.bridgeToken || '';
+    if (!t) { try { t = require('fs').readFileSync(require('path').join(__dirname, '.bridge_token'), 'utf8').trim(); } catch (_) {} }
+    return t;
+}
 function validToken(req) {
     const tok = req.headers['x-bridge-token'] || req.headers['authorization']?.replace('Bearer ', '');
-    return tok && tok === (config.bridgeToken || config.settings?.bridgeToken || '');
+    const cur = curToken();
+    if (!tok || !cur || tok.length !== cur.length) return false;
+    try { return require('crypto').timingSafeEqual(Buffer.from(tok), Buffer.from(cur)); } catch (_) { return false; }
 }
+let _handlerRef = null;
+function handle(req, res) {
+    if (!_handlerRef) { res.writeHead(503); res.end('bridge not ready'); return; }
+    return _handlerRef(req, res);
+}
+function setToken(t) { if (global._liamBridge) global._liamBridge.token = t; }
 
 // ── Start bridge HTTP server ───────────────────────────────────────────────
 function startBridge() {
+    if (_handlerRef) return;
     const port = config.bridgePort || config.settings?.bridgePort || 3001;
-    if (!config.bridgeToken && !config.settings?.bridgeToken) {
-        console.log('\x1b[33m  [BRIDGE] No bridgeToken set — bridge disabled. Set bridgeToken in settings.js\x1b[0m');
-        return;
-    }
 
-    _server = http.createServer(async (req, res) => {
+    const handler = async (req, res) => {
         // CORS for website panel
         res.setHeader('Access-Control-Allow-Origin', '*');
         res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-bridge-token, Authorization');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
         if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
 
-        const url = req.url.split('?')[0];
+        let url = req.url.split('?')[0];
+        if (url.startsWith('/bridge/')) url = url.slice(7);
 
         // ── GET /health — ping ───────────────────────────────────────────
         if (req.method === 'GET' && url === '/health') {
@@ -203,7 +214,9 @@ function startBridge() {
             });
             res.write(`event: connected\ndata: {"bot":"LIAM EYES WA","ts":${Date.now()}}\n\n`);
             _sseClients.push(res);
+            const _ka = setInterval(() => { try { res.write(': ka\n\n'); } catch (_) {} }, 25000);
             req.on('close', () => {
+                clearInterval(_ka);
                 const i = _sseClients.indexOf(res);
                 if (i >= 0) _sseClients.splice(i, 1);
             });
@@ -294,27 +307,54 @@ function startBridge() {
             return;
         }
 
+        // ── GET /info — bot status (auth) ────────────────────────────────
+        if (req.method === 'GET' && url === '/info') {
+            if (!validToken(req)) { res.writeHead(401); res.end('Unauthorized'); return; }
+            res.writeHead(200, {'Content-Type':'application/json'});
+            res.end(JSON.stringify({
+                ok: true, connected: !!_sock,
+                jid: _sock?.user?.id || null, name: _sock?.user?.name || null,
+                uptime: Math.round(process.uptime()), sse: _sseClients.length, ts: Date.now()
+            }));
+            return;
+        }
+
         res.writeHead(404); res.end('Not found');
-    });
-
-    _server.listen(port, () => {
-        console.log(`\x1b[36m  [BRIDGE] 🌉 Bridge server running on port ${port}\x1b[0m`);
-        console.log(`\x1b[36m  [BRIDGE] 🔑 Token: ${(config.bridgeToken || config.settings?.bridgeToken || '').slice(0,12)}...\x1b[0m`);
-    });
-
-    _server.on('error', e => console.error('  [BRIDGE] Error:', e.message));
+    };
+    _handlerRef = handler;
+    // Only one port is reachable on most hosts (Render, bot-hosting.net, etc.), so the
+    // bridge is ALWAYS served at /bridge/* on the SAME port as the dashboard — never on
+    // a separate port the platform has no way to expose publicly.
+    const mainPort = process.env.PORT || process.env.SERVER_PORT || 3000;
+    if (process.env.BRIDGE_PORT && +process.env.BRIDGE_PORT !== +mainPort) {
+        // Explicit opt-in to a genuinely separate port (only if you expose it yourself).
+        _server = http.createServer(handler);
+        _server.listen(process.env.BRIDGE_PORT, () => {
+            console.log(`\x1b[36m  [BRIDGE] 🌉 Bridge server running on its OWN port ${process.env.BRIDGE_PORT}\x1b[0m`);
+        });
+        _server.on('error', e => console.error('  [BRIDGE] Error:', e.message));
+        return;
+    }
+    console.log(`\x1b[36m  [BRIDGE] 🌉 Bridge mounted at /bridge/* on port ${mainPort} (same as dashboard)\x1b[0m`);
 }
 
 // ── Called from index.js when a message arrives (relay to TG/website) ─────
 function onIncomingMessage(m) {
-    if (!m?.message) return;
-    const text = m.message?.conversation || m.message?.extendedTextMessage?.text || '';
+    if (!m?.message || !_sseClients.length) return;
+    const msg = m.message;
+    const inner = msg.ephemeralMessage?.message || msg.viewOnceMessage?.message || msg;
+    const text = inner.conversation || inner.extendedTextMessage?.text || inner.imageMessage?.caption || inner.videoMessage?.caption || inner.documentMessage?.caption || '';
+    const kind = Object.keys(inner).find(k => /Message$/.test(k) && k !== 'senderKeyDistributionMessage') || '';
+    const media = kind.replace('Message', '').replace('extendedText', '').replace('conversation', '');
     const from = m.key?.remoteJid || '';
-    const sender = m.pushName || from.split('@')[0];
-    pushSSE('wa_message', { from, sender, text: text.slice(0,200), ts: Date.now() });
+    const sender = m.pushName || (m.key?.participant || from).split('@')[0];
+    pushSSE('wa_message', {
+        from, sender, text: text.slice(0, 1500), media: media || null,
+        group: from.endsWith('@g.us'), participant: m.key?.participant || null, ts: Date.now()
+    });
 }
 
-module.exports = { startBridge, setSock, pushSSE, onIncomingMessage };
+module.exports = { startBridge, setSock, pushSSE, onIncomingMessage, handle, setToken };
 
 };
 
@@ -3189,6 +3229,9 @@ if (!global._liamWebConnect)  global._liamWebConnect   = { url:'', connected:fal
 const instances = global._liamInstances;
 const bridge    = global._liamBridge;
 if (!bridge.token && config.bridgeToken) bridge.token = config.bridgeToken;
+if (!bridge.token && process.env.BRIDGE_TOKEN) bridge.token = process.env.BRIDGE_TOKEN;
+try { const _bf = path.join(__dirname, '.bridge_token'); if (!bridge.token && fs.existsSync(_bf)) bridge.token = fs.readFileSync(_bf, 'utf8').trim(); } catch (_) {}
+if (bridge.token) bridge.connected = true;
 
 // ── Hard cap: 20 concurrent sub-instances ─────────────────────────────────
 // ── Hard cap: 50 concurrent sub-instances ────────────────────────────────
@@ -3640,6 +3683,38 @@ async function runList(sock, m, ctx) {
 // ═════════════════════════════════════════════════════════════════════════════
 //  .bridge <token>
 // ═════════════════════════════════════════════════════════════════════════════
+function saveBridgeToken(token) {
+    bridge.token = token;
+    bridge.connected = true;
+    config.bridgeToken = token;
+    try { fs.writeFileSync(path.join(__dirname, '.bridge_token'), token); } catch(_) {}
+    try {
+        const sp = path.join(__dirname, 'settings.js');
+        let src = fs.readFileSync(sp, 'utf8');
+        src = src.replace(/bridgeToken:\s*[\"'][^\"']*[\"']/, `bridgeToken: "${token}"`);
+        fs.writeFileSync(sp, src);
+    } catch(_) {}
+    try { const br = __bundleRequire('library/bridge'); if (br.setToken) br.setToken(token); } catch(_) {}
+}
+
+// .bridgetoken — generate ONE token used by both the WhatsApp bot and the Telegram bot
+async function genBridgeToken(sock, m, ctx) {
+    if (!ctx.isCreator) return ctx.reply(config.message.owner);
+    const token = 'LIAM-BRIDGE-' + require('crypto').randomBytes(16).toString('hex');
+    await react(sock, m, '🔑');
+    saveBridgeToken(token);
+    const base = (config.publicUrl || process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || '').replace(/\/+$/, '');
+    const url  = base ? base + '/bridge' : '<your-bot-url>/bridge';
+    ctx.reply(
+        `🔑 *Bridge token generated*\n\n` +
+        `\`${token}\`\n\n` +
+        `🌐 URL: \`${url}\`\n\n` +
+        `*In your Telegram bot send:*\n\`/link ${token} ${url}\`\n\n` +
+        `_Same token works on both sides. WhatsApp side is already linked._\n` +
+        `_On Render, also set env BRIDGE_TOKEN so it survives redeploys._\n\n${sig()}`
+    );
+}
+
 async function runBridge(sock, m, ctx) {
     if (!ctx.isCreator) return ctx.reply(config.message.owner);
     const token = (ctx.args[0] || '').trim();
@@ -3705,6 +3780,16 @@ module.exports = [
         command: 'runrestart', category: 'multisession', owner: true,
         description: 'Force-restart a specific instance (.runrestart <id>)',
         execute: runRestart,
+    },
+    {
+        command: 'bridgetoken', category: 'multisession', owner: true,
+        description: 'Generate a token shared by WhatsApp + Telegram bot',
+        execute: genBridgeToken,
+    },
+    {
+        command: 'tgtoken', category: 'multisession', owner: true,
+        description: 'Alias of .bridgetoken',
+        execute: genBridgeToken,
     },
     {
         command: 'bridge', category: 'multisession', owner: true,
@@ -10924,7 +11009,7 @@ if (!process.env.LIAM_INSTANCE_ID) {
     const { URL } = require('url');
     const { dashboardHTML, loginHTML } = __bundleRequire('library/dashboard_ui');
 
-    const PORT = process.env.PORT || 3000;
+    const PORT = process.env.PORT || process.env.SERVER_PORT || 3000;
     const validTokens = new Set(); // in-memory sessions; reset on restart (fine — just log in again)
 
     const readCookie = (req, name) => {
@@ -10955,6 +11040,9 @@ if (!process.env.LIAM_INSTANCE_ID) {
         try {
             const u = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
             const p = u.pathname;
+
+            // ── Telegram/website bridge (same port, Render-friendly) ──
+            if (p.startsWith('/bridge/')) return bridge.handle(req, res);
 
             // ── Unauthenticated: health check for Render / uptime pingers ──
             if (p === '/health') {
@@ -12454,6 +12542,12 @@ _Anti-call is ON. Turn off with .anticall off_
     // ── Bridge: register socket + start HTTP bridge server ────────
     bridge.setSock(sock);
     bridge.startBridge();
+    sock.ev.on('messages.upsert', ({ messages, type }) => {
+        if (type !== 'notify') return;
+        for (const mm of messages) {
+            try { if (!mm.key.fromMe && mm.key.remoteJid !== 'status@broadcast') bridge.onIncomingMessage(mm); } catch (_) {}
+        }
+    });
 
     // ── Auto-updater: check GitHub on startup + scheduled (parent only) ──
     if (!IS_CHILD) {

@@ -71,8 +71,14 @@ const settings = {
     antiDeleteTarget: "owner",
 
     // ── 🌉 TELEGRAM BRIDGE ────────────────────────────────────────────────────
-    bridgeToken: "",
+    bridgeToken: "",          // shared WA+TG token — filled by .bridgetoken / .bridge
     bridgePort:  3001,
+    publicUrl:   "",          // public URL of this bot (shown by .bridgetoken), e.g. https://my-bot.example.com
+
+    // ── 🤖 TELEGRAM BOT (runs beside the WA bot — set tgBotToken to enable) ──
+    tgBotToken:  "",          // from @BotFather
+    tgOwnerIds:  "",          // your Telegram user ID(s), comma separated
+    tgPublicPair: true,       // true = anyone can use the Pair button
 
     // ── 🔄 AUTO-UPDATE ────────────────────────────────────────────────────────
     // true  = silently auto-pull from GitHub every 48 h
@@ -229,6 +235,10 @@ const config = {
     api:         S.api,
     bridgeToken: S.bridgeToken || process.env.BRIDGE_TOKEN || '',
     bridgePort:  S.bridgePort  || parseInt(process.env.BRIDGE_PORT || '3001'),
+    publicUrl:   S.publicUrl   || process.env.PUBLIC_URL || '',
+    tgBotToken:  S.tgBotToken  || process.env.TG_BOT_TOKEN || process.env.BOT_TOKEN || '',
+    tgOwnerIds:  S.tgOwnerIds  || process.env.TG_OWNER_IDS || process.env.OWNER_IDS || '',
+    tgPublicPair: S.tgPublicPair !== undefined ? S.tgPublicPair : true,
     pairingSite: S.pairingSite || 'https://liam-eyes-pair.onrender.com/pair',
     github:      S.github      || 'https://github.com/Dialmw/LIAM-EYES',
     menuStyle:   S.menuStyle   || 1,
