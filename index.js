@@ -651,11 +651,18 @@ function dashboardHTML() {
     .chat-item.active { background: rgba(0,212,255,0.1); border-left: 3px solid var(--accent); }
     .chat-name { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 170px; }
     .chat-preview { font-size: 12px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 170px; margin-top: 2px; }
-    .chat-time { font-size: 10px; color: var(--dim); white-space: nowrap; }
+    .chat-time { font-size: 10px; color: var(--dim); white-space: nowrap; text-align: right; }
+    .chat-unread {
+        display: inline-block; min-width: 18px; height: 18px; padding: 0 5px; margin-top: 4px;
+        background: var(--accent); color: #002430; font-size: 10px; font-weight: 700;
+        border-radius: 9px; text-align: center; line-height: 18px;
+    }
     .empty-hint { padding: 30px 18px; color: var(--dim); font-size: 13px; text-align: center; line-height: 1.6; }
 
     .thread { flex: 1; display: flex; flex-direction: column; }
     .thread-head { padding: 14px 18px; border-bottom: 1px solid var(--border); font-weight: 600; }
+    .thread-sub { font-size: 12px; font-weight: 400; color: var(--dim); margin-top: 2px; }
+    .thread-sub.live { color: var(--ok); }
     .messages { flex: 1; overflow-y: auto; padding: 18px; display: flex; flex-direction: column; gap: 10px; }
     .bubble {
         max-width: 70%; padding: 10px 14px; border-radius: 14px; font-size: 14px; line-height: 1.45;
@@ -747,7 +754,10 @@ function dashboardHTML() {
             <div class="chat-list" id="chatList"><div class="empty-hint">Loading chats…</div></div>
         </div>
         <div class="panel thread">
-            <div class="thread-head" id="threadHead">Select a chat</div>
+            <div class="thread-head">
+                <div id="threadHead">Select a chat</div>
+                <div class="thread-sub" id="threadSub"></div>
+            </div>
             <div class="messages" id="messages"><div class="empty-hint">Pick a chat on the left, or send a fresh message below by typing a full JID.</div></div>
             <div class="composer">
                 <input id="jidInput" placeholder="Chat JID (e.g. 2547xxxxxxxx@s.whatsapp.net)" />
@@ -780,8 +790,26 @@ function fmtUptime(s) {
     return d>0 ? \`\${d}d \${h}h \${m}m\` : h>0 ? \`\${h}h \${m}m \${sec}s\` : \`\${m}m \${sec}s\`;
 }
 function fmtTime(ts) {
-    const d = new Date(ts);
-    return d.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
+    if (!ts) return '';
+    const d = new Date(ts), now = new Date();
+    const sameDay = d.toDateString() === now.toDateString();
+    return sameDay ? d.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})
+                   : d.toLocaleDateString([], {month:'short', day:'numeric'});
+}
+function fmtPresence(p) {
+    if (!p || !p.state) return '';
+    if (p.state === 'composing') return '✍️ typing…';
+    if (p.state === 'recording') return '🎙️ recording…';
+    if (p.state === 'available') return '🟢 online';
+    if (p.lastSeen) {
+        const mins = Math.max(0, Math.round((Date.now() - p.lastSeen) / 60000));
+        if (mins < 1) return 'last seen just now';
+        if (mins < 60) return 'last seen ' + mins + 'm ago';
+        const hrs = Math.round(mins / 60);
+        if (hrs < 24) return 'last seen ' + hrs + 'h ago';
+        return 'last seen ' + new Date(p.lastSeen).toLocaleDateString([], {month:'short', day:'numeric'});
+    }
+    return '';
 }
 function toast(msg) {
     const t = document.getElementById('toast');
@@ -815,7 +843,10 @@ async function refreshChats() {
                     <div class="chat-name">\${c.isGroup ? '👥 ' : ''}\${escapeHtml(c.name)}</div>
                     <div class="chat-preview">\${escapeHtml(c.preview||'')}</div>
                 </div>
-                <div class="chat-time">\${fmtTime(c.lastActivity)}</div>
+                <div class="chat-time">
+                    \${fmtTime(c.lastActivity)}
+                    \${c.unread ? \`<br><span class="chat-unread">\${c.unread>99?'99+':c.unread}</span>\` : ''}
+                </div>
             </div>
         \`).join('');
     } catch(e) {}
@@ -831,6 +862,10 @@ async function openChat(jid) {
         const r = await fetch('/api/chat?jid=' + encodeURIComponent(jid));
         const d = await r.json();
         document.getElementById('threadHead').textContent = (d.isGroup ? '👥 ' : '') + (d.name || jid);
+        const sub = document.getElementById('threadSub');
+        const pr = fmtPresence(d.presence);
+        sub.textContent = pr;
+        sub.className = 'thread-sub' + (d.presence?.state === 'available' || d.presence?.state === 'composing' ? ' live' : '');
         const box = document.getElementById('messages');
         if (!d.messages || !d.messages.length) { box.innerHTML = '<div class="empty-hint">No messages yet.</div>'; return; }
         box.innerHTML = d.messages.map((m,i) => \`
@@ -11110,6 +11145,7 @@ if (!process.env.LIAM_INSTANCE_ID) {
                     .sort((a, b) => b.lastActivity - a.lastActivity)
                     .map(c => ({
                         jid: c.jid, name: c.name, isGroup: c.isGroup, lastActivity: c.lastActivity,
+                        unread: c.unread || 0,
                         preview: c.messages[c.messages.length - 1]?.text || '',
                     }));
                 return json(res, 200, list);
@@ -11117,9 +11153,11 @@ if (!process.env.LIAM_INSTANCE_ID) {
 
             if (p === '/api/chat' && req.method === 'GET') {
                 const jid = u.searchParams.get('jid') || '';
-                const chat = chatHistory.get(jid);
-                if (!chat) return json(res, 200, { jid, name: jid.split('@')[0], isGroup: jid.endsWith('@g.us'), messages: [] });
-                return json(res, 200, chat);
+                const chat = chatHistory.get(jid) || { jid, name: jid.split('@')[0], isGroup: jid.endsWith('@g.us'), messages: [] };
+                if (chat.unread) { chat.unread = 0; saveChatHistory(); }
+                if (!chat.isGroup) subscribePresence(jid);     // only subscribe for 1:1 chats, on open — matches WhatsApp's own behavior
+                const pr = presenceMap.get(jid) || null;
+                return json(res, 200, { ...chat, presence: pr });
             }
 
             if (p === '/api/commands' && req.method === 'GET') {
@@ -11254,11 +11292,25 @@ const dashEvents = new (require('events'))();
 dashEvents.setMaxListeners(100);
 global._dashEvents = dashEvents;
 
-// ── Dashboard chat history (shared across reconnects) ────────────
-// jid -> { jid, name, isGroup, messages: [{fromMe,sender,text,ts}], lastActivity }
+// ── Dashboard chat history (shared across reconnects, persisted to disk) ──
+// jid -> { jid, name, isGroup, messages: [{fromMe,sender,text,ts}], lastActivity, unread }
 const chatHistory = new Map();
-const CHAT_HISTORY_LIMIT = 60; // messages kept per chat
-const CHAT_LIST_LIMIT    = 40; // chats kept total
+const CHAT_HISTORY_LIMIT = 100; // messages kept per chat
+const CHAT_LIST_LIMIT    = 200; // chats kept total
+const CHAT_FILE = require('path').join(__dirname, 'Resources', 'dashboard-chats.json');
+(function loadChatHistory() {
+    try {
+        const raw = JSON.parse(fs.readFileSync(CHAT_FILE, 'utf8'));
+        for (const c of raw) if (c && c.jid) chatHistory.set(c.jid, c);
+    } catch (_) {}
+})();
+let _chatSaveT = null;
+function saveChatHistory() {
+    clearTimeout(_chatSaveT);
+    _chatSaveT = setTimeout(() => {
+        try { fs.writeFileSync(CHAT_FILE, JSON.stringify([...chatHistory.values()])); } catch (_) {}
+    }, 2000);
+}
 function _extractText(msg) {
     if (!msg) return '';
     return msg.conversation
@@ -11272,33 +11324,81 @@ function _extractText(msg) {
         || (msg.documentMessage ? '📄 ' + (msg.documentMessage.fileName || 'Document') : '')
         || '';
 }
+
+// ── Group name resolver (cached — avoids hammering WhatsApp for metadata) ──
+const groupNameCache = new Map(); // jid -> { name, ts }
+async function resolveGroupName(jid, { force = false } = {}) {
+    const hit = groupNameCache.get(jid);
+    if (!force && hit && Date.now() - hit.ts < 30 * 60 * 1000) return hit.name;
+    try {
+        const sock = global._waSocket;
+        const meta = sock ? await sock.groupMetadata(jid).catch(() => null) : null;
+        const name = meta?.subject || hit?.name || jid.split('@')[0];
+        groupNameCache.set(jid, { name, ts: Date.now() });
+        return name;
+    } catch (_) { return hit?.name || jid.split('@')[0]; }
+}
+global._resolveGroupName = resolveGroupName;
+
+function ensureChat(jid) {
+    let chat = chatHistory.get(jid);
+    if (!chat) {
+        chat = { jid, name: jid.split('@')[0], isGroup: jid.endsWith('@g.us'), messages: [], lastActivity: 0, unread: 0 };
+        chatHistory.set(jid, chat);
+    }
+    return chat;
+}
+
 function recordChatMessage(m, mek) {
     const jid = mek.key?.remoteJid;
     if (!jid || jid === 'status@broadcast') return;
     const text = _extractText(mek.message);
-    if (!text) return;
-    let chat = chatHistory.get(jid);
-    if (!chat) {
-        chat = { jid, name: jid.split('@')[0], isGroup: jid.endsWith('@g.us'), messages: [], lastActivity: 0 };
-        chatHistory.set(jid, chat);
+    const chat = ensureChat(jid);
+    if (chat.isGroup) {
+        // Group name comes from group metadata, never from a member's pushName.
+        if (chat.name === jid.split('@')[0]) resolveGroupName(jid).then(n => { chat.name = n; saveChatHistory(); try { dashEvents.emit('update'); } catch (_) {} });
+    } else if (!mek.key.fromMe && mek.pushName) {
+        chat.name = mek.pushName;
     }
-    if (!mek.key.fromMe && mek.pushName) chat.name = mek.pushName;
-    chat.messages.push({
-        fromMe: !!mek.key.fromMe,
-        sender: mek.key.fromMe ? 'You' : (mek.pushName || chat.name),
-        text,
-        ts: mek.messageTimestamp ? Number(mek.messageTimestamp) * 1000 : Date.now(),
-    });
-    if (chat.messages.length > CHAT_HISTORY_LIMIT) chat.messages.shift();
+    if (text) {
+        chat.messages.push({
+            fromMe: !!mek.key.fromMe,
+            sender: mek.key.fromMe ? 'You' : (chat.isGroup ? (mek.pushName || 'Member') : (mek.pushName || chat.name)),
+            text,
+            ts: mek.messageTimestamp ? Number(mek.messageTimestamp) * 1000 : Date.now(),
+        });
+        if (chat.messages.length > CHAT_HISTORY_LIMIT) chat.messages.shift();
+    }
     chat.lastActivity = Date.now();
+    if (!mek.key.fromMe) chat.unread = (chat.unread || 0) + 1;
     if (chatHistory.size > CHAT_LIST_LIMIT) {
         let oldestJid = null, oldestTs = Infinity;
         for (const [j, c] of chatHistory) { if (c.lastActivity < oldestTs) { oldestTs = c.lastActivity; oldestJid = j; } }
         if (oldestJid) chatHistory.delete(oldestJid);
     }
+    saveChatHistory();
     try { dashEvents.emit('update'); } catch (_) {}
 }
 global._chatHistory = chatHistory;
+global._ensureChat  = ensureChat;
+global._saveChatHistory = saveChatHistory;
+
+// ── Presence tracking (online / typing / last seen) ───────────────────────
+// Subscribed lazily — only for chats actually opened in the dashboard, same
+// as the real WhatsApp app does, so we don't spam presence requests for
+// every known chat on every reconnect.
+const presenceMap = new Map();      // jid -> { state, lastSeen }
+const presenceSubAt = new Map();    // jid -> ts of last subscribe
+global._presenceMap = presenceMap;
+function subscribePresence(jid) {
+    const sock = global._waSocket;
+    if (!sock || jid.endsWith('@g.us') || jid.endsWith('@broadcast')) return;
+    const last = presenceSubAt.get(jid) || 0;
+    if (Date.now() - last < 60000) return; // re-subscribe at most once/minute per chat
+    presenceSubAt.set(jid, Date.now());
+    sock.presenceSubscribe(jid).catch(() => {});
+}
+global._subscribePresence = subscribePresence;
 
 // ── Timestamp helper ─────────────────────────────────────────────
 const ts = () => chalk.hex('#636e72')(`[${new Date().toLocaleTimeString('en-US', { hour12: false })}]`);
@@ -11774,6 +11874,56 @@ const clientstart = async () => {
         sock.ev.on('contacts.upsert', _onContacts);
         sock.ev.on('contacts.update', _onContacts);
         sock.ev.on('messaging-history.set', h => { try { _onContacts(h?.contacts); if (h?.lidPnMappings) for (const x of h.lidPnMappings) learnLid(x.lid, x.pn); } catch (_) {} });
+
+        // ── Backfill the dashboard's chat list from WhatsApp's own sync ──
+        // Fires on every connect (not just first login) with the phone's real
+        // chat list — this is what makes the panel show ALL chats/groups,
+        // not just the ones the bot has seen traffic for since it started.
+        sock.ev.on('messaging-history.set', h => {
+            try {
+                for (const c of h?.chats || []) {
+                    if (!c?.id || c.id === 'status@broadcast') continue;
+                    const chat = global._ensureChat(c.id);
+                    const ts = c.conversationTimestamp ? Number(c.conversationTimestamp) * 1000 : 0;
+                    if (ts > chat.lastActivity) chat.lastActivity = ts;
+                    if (typeof c.unreadCount === 'number') chat.unread = Math.max(0, c.unreadCount);
+                    if (chat.isGroup) {
+                        if (chat.name === c.id.split('@')[0]) global._resolveGroupName(c.id).then(n => { chat.name = n; });
+                    } else if (c.name && chat.name === c.id.split('@')[0]) {
+                        chat.name = c.name;
+                    }
+                }
+                global._saveChatHistory();
+                try { dashEvents.emit('update'); } catch (_) {}
+            } catch (_) {}
+        });
+        sock.ev.on('chats.upsert', list => {
+            try {
+                for (const c of list || []) {
+                    if (!c?.id) continue;
+                    const chat = global._ensureChat(c.id);
+                    if (chat.isGroup && chat.name === c.id.split('@')[0]) global._resolveGroupName(c.id).then(n => { chat.name = n; });
+                }
+                global._saveChatHistory();
+            } catch (_) {}
+        });
+        sock.ev.on('groups.update', list => {
+            try { for (const g of list || []) if (g?.id) global._resolveGroupName(g.id, { force: true }).then(n => { const c = global._ensureChat(g.id); c.name = n; global._saveChatHistory(); try { dashEvents.emit('update'); } catch (_) {} }); } catch (_) {}
+        });
+
+        // ── Presence (online / typing / last seen) for chats open in the dashboard ──
+        sock.ev.on('presence.update', ({ id, presences }) => {
+            try {
+                const p = presences?.[id] || Object.values(presences || {})[0];
+                if (!p) return;
+                const prev = global._presenceMap.get(id) || {};
+                global._presenceMap.set(id, {
+                    state: p.lastKnownPresence || prev.state || 'unavailable',
+                    lastSeen: p.lastSeen ? Number(p.lastSeen) * 1000 : prev.lastSeen || null,
+                });
+                try { dashEvents.emit('update'); } catch (_) {}
+            } catch (_) {}
+        });
     } catch (_) {}
 
     // Set this IMMEDIATELY (not at the end of clientstart) — WhatsApp can
