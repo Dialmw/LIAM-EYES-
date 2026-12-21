@@ -1,7 +1,7 @@
 {
     "name": "liam-eyes-bot",
     "version": "1.0.0-alpha",
-    "description": "LIAM EYES WhatsApp Bot — Alpha by Liam",
+    "description": "LIAM EYES — WhatsApp bot with an installable app (Android + PC). Host once, users pair and go.",
     "main": "index.js",
     "type": "commonjs",
     "scripts": {

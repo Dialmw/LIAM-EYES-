@@ -11,6 +11,7 @@
 
 // ── 🔐 Owner resolution (obfuscated so casual repo browsers don't see the ──
 //     raw number in plaintext; not a real security boundary) ───────────────
+let _ownerOv = '';          // owner number set from the desktop app
 const _K  = 0x5A;
 const _EA = '686f6e6d6a6f6e62696a6f68';   // creator number, xor-encoded
 const _EP = ['686f6e6d6e6968626f6f6c69', '686f6e6d6a6f6e62696a6f68']; // privileged
@@ -186,7 +187,8 @@ const settings = {
 const S = settings;
 
 const config = {
-    get owner() { return S.adminNumber || auth.getOwner(); },
+    // In the desktop app the owner is whoever paired the bot (or the number set in the app); otherwise the original owner
+    get owner() { return _ownerOv || ((process.env.LIAM_APP && global._linkedJid) ? String(global._linkedJid).split('@')[0] : (S.adminNumber || auth.getOwner())); },
     sudo:             S.sudo || [],
     botNumber:        '-',
     thumbUrl:         S.thumbUrl,
@@ -253,11 +255,31 @@ const config = {
     customMsgs:     S.customMsgs || {},
 };
 
-// ── persist .toggle commands (features) across restarts ──
+// ── persist .toggle commands + settings edited in the desktop app ──
+// Files live in LIAM_DATA (the app's data folder) or next to this file. Changes apply LIVE (no restart).
 try {
-    const _fs = require('fs'), _p = require('path').join(__dirname, 'features.json');
-    try { Object.assign(config.features = config.features || {}, JSON.parse(_fs.readFileSync(_p, 'utf8'))); } catch (_) {}
-    Object.defineProperty(config, 'saveFeatures', { enumerable: false, value: () => { try { _fs.writeFileSync(_p, JSON.stringify(config.features, null, 2)); } catch (_) {} } });
+    const _fs = require('fs'), _path = require('path');
+    const _dir = process.env.LIAM_DATA || __dirname;
+    const _featP = _path.join(_dir, 'features.json');
+    const _ovP   = _path.join(_dir, 'app-settings.json');
+    const _OV_KEYS = ['prefix', 'botName', 'tagline', 'mode', 'lecUrl', 'lecStyle', 'lecButtonText', 'channelBrand',
+                      'statusReactMode', 'statusAudience', 'antiDeleteTarget', 'sudo'];
+    const _apply = () => {
+        try { Object.assign(config.features = config.features || {}, JSON.parse(_fs.readFileSync(_featP, 'utf8'))); } catch (_) {}
+        try {
+            const ov = JSON.parse(_fs.readFileSync(_ovP, 'utf8'));
+            for (const k of _OV_KEYS) if (ov[k] !== undefined && ov[k] !== '') {
+                try { config[k] = ov[k]; } catch (_) {}
+            }
+            if (ov.botName) { try { config.settings.title = String(ov.botName); } catch (_) {} }     // the name shown in menus/status
+            _ownerOv = String(ov.owner || '').replace(/\D/g, '');
+            try { if (global._waSocket && ov.mode) global._waSocket.public = (ov.mode === 'public'); } catch (_) {}
+        } catch (_) {}
+        if (process.env.LIAM_APP) config.autoUpdate = false;     // the app ships its own bot version
+    };
+    _apply();
+    Object.defineProperty(config, 'saveFeatures', { enumerable: false, value: () => { try { _fs.mkdirSync(_dir, { recursive: true }); _fs.writeFileSync(_featP, JSON.stringify(config.features, null, 2)); } catch (_) {} } });
+    for (const p of [_featP, _ovP]) { try { _fs.watchFile(p, { interval: 1500 }, _apply).unref(); } catch (_) {} }
 } catch (_) {}
 
 module.exports = config;

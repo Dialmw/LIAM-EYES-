@@ -13,7 +13,7 @@
     "env": {
         "DASHBOARD_PASSWORD": {
             "required": true,
-            "description": "Password for the web control center — change from default before deploying"
+            "description": "Password for the web control center \u2014 change from default before deploying"
         },
         "SESSION_ID": {
             "required": false,
@@ -34,14 +34,27 @@
         "RAPIDAPI_KEY": {
             "required": false,
             "description": "RapidAPI key for API-backed commands"
+        },
+        "HUB_DIR": {
+            "required": false,
+            "description": "Where user accounts + sessions are stored. Point it at a persistent disk so users stay paired after restarts."
+        },
+        "HUB_MAX_BOTS": {
+            "required": false,
+            "description": "Max user bots running at once (default is calculated from the available memory)"
+        },
+        "HUB": {
+            "required": false,
+            "description": "Set to 0 to turn the app hub off"
         }
     },
     "persistent": [
         "sessions",
-        "Resources"
+        "Resources",
+        "hub"
     ],
     "healthcheck": {
-        "path": "/",
+        "path": "/health",
         "expected_status": 200
     }
 }
